@@ -1,0 +1,100 @@
+name: "GivAgent AEO Docs Readiness Check"
+description: "Audit whether your documentation domain is readable by AI coding agents (/llms.txt, Markdown negotiation, MCP discovery, robots policy) and gate deploys on min_score."
+author: "SJK Systems"
+branding:
+  icon: "check-circle"
+  color: "green"
+
+inputs:
+  domain:
+    description: "Public documentation domain to audit (for example: docs.example.com)"
+    required: true
+  min_score:
+    description: "Minimum AEO readiness score (0 to 100) required to pass"
+    required: false
+    default: "75"
+  fail_on_below:
+    description: "Fail the CI job with HTTP 422 when the score is below min_score (true or false)"
+    required: false
+    default: "true"
+
+outputs:
+  score:
+    description: "Measured AEO readiness score (0 to 100)"
+    value: ${{ steps.audit.outputs.score }}
+  grade:
+    description: "Measured AEO grade (A+, A, B, C, D, or F)"
+    value: ${{ steps.audit.outputs.grade }}
+  passed:
+    description: "Whether actual_score >= min_score (true or false)"
+    value: ${{ steps.audit.outputs.passed }}
+  http_status:
+    description: "HTTP status code returned by GivAgent AEO Audit (200 or 422)"
+    value: ${{ steps.audit.outputs.http_status }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: audit
+      name: Run GivAgent AEO Audit
+      shell: bash
+      env:
+        AEO_DOMAIN_RAW: ${{ inputs.domain }}
+        AEO_MIN_SCORE: ${{ inputs.min_score }}
+        AEO_FAIL: ${{ inputs.fail_on_below }}
+      run: |
+        set -euo pipefail
+
+        CLEAN_DOMAIN="${AEO_DOMAIN_RAW#https://}"
+        CLEAN_DOMAIN="${CLEAN_DOMAIN#http://}"
+        CLEAN_DOMAIN="${CLEAN_DOMAIN%%/*}"
+        CLEAN_DOMAIN="$(printf '%s' "${CLEAN_DOMAIN}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+
+        if [[ ! "${CLEAN_DOMAIN}" =~ ^[a-z0-9.-]+$ ]] || [[ "${CLEAN_DOMAIN}" != *.* ]]; then
+          echo "::error::Invalid domain input: '${AEO_DOMAIN_RAW}'. Provide a public hostname such as docs.example.com."
+          exit 1
+        fi
+
+        if [[ ! "${AEO_MIN_SCORE}" =~ ^[0-9]+$ ]] || [ "${AEO_MIN_SCORE}" -lt 0 ] || [ "${AEO_MIN_SCORE}" -gt 100 ]; then
+          echo "::error::Invalid min_score input: '${AEO_MIN_SCORE}'. Provide an integer from 0 to 100."
+          exit 1
+        fi
+
+        FAIL_FLAG="0"
+        if [ "${AEO_FAIL}" = "true" ] || [ "${AEO_FAIL}" = "1" ]; then
+          FAIL_FLAG="1"
+        fi
+
+        URL="https://givagent.io/v1/audit?domain=${CLEAN_DOMAIN}&min_score=${AEO_MIN_SCORE}&fail_status=${FAIL_FLAG}"
+        BODY_FILE="$(mktemp)"
+        trap 'rm -f "${BODY_FILE}"' EXIT
+
+        HTTP_CODE="$(curl -sS -H "Accept: text/markdown" -o "${BODY_FILE}" -w "%{http_code}" "${URL}")"
+        cat "${BODY_FILE}"
+        echo ""
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${BODY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        SCORE="$(sed -n 's/^score: \([0-9][0-9]*\)\/100.*/\1/p' "${BODY_FILE}" | head -n 1)"
+        GRADE="$(sed -n 's/^score: [0-9][0-9]*\/100 | grade: \([^ |]*\).*/\1/p' "${BODY_FILE}" | head -n 1)"
+        GATE_PASSED="false"
+        if [ -n "${SCORE}" ] && [ "${SCORE}" -ge "${AEO_MIN_SCORE}" ]; then
+          GATE_PASSED="true"
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          {
+            echo "score=${SCORE}"
+            echo "grade=${GRADE}"
+            echo "passed=${GATE_PASSED}"
+            echo "http_status=${HTTP_CODE}"
+          } >> "${GITHUB_OUTPUT}"
+        fi
+
+        if [ "${HTTP_CODE}" != "200" ]; then
+          echo "::error::GivAgent AEO check failed for ${CLEAN_DOMAIN} (score=${SCORE:-unknown}/100, required min_score=${AEO_MIN_SCORE}, HTTP ${HTTP_CODE}). See step summary for copy-paste fixes."
+          exit 1
+        fi
