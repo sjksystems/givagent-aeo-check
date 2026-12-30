@@ -32,7 +32,7 @@ jobs:
     steps:
       - name: Check AI agent readability
         id: aeo
-        uses: seankwon816/givagent-aeo-check@v1
+        uses: sjksystems/givagent-aeo-check@v1
         with:
           domain: docs.your-project.dev
           min_score: "75"
